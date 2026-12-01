@@ -1,3 +1,3 @@
-# `fast-magic-string-linux-arm64-musl`
+# `strion-linux-arm64-musl`
 
-This is the **aarch64-unknown-linux-musl** binary for `fast-magic-string`
+This is the **aarch64-unknown-linux-musl** binary for `strion`

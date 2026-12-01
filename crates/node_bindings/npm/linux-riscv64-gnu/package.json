@@ -1,0 +1,34 @@
+{
+  "name": "strion-linux-riscv64-gnu",
+  "version": "0.1.0",
+  "description": "A fast string manipulator with source map generation",
+  "cpu": [
+    "riscv64"
+  ],
+  "main": "node_bindings.linux-riscv64-gnu.node",
+  "files": [
+    "node_bindings.linux-riscv64-gnu.node"
+  ],
+  "keywords": [
+    "magic-string",
+    "napi",
+    "napi-rs"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">= 10"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public",
+    "provenance": true
+  },
+  "repository": "https://github.com/hai-x/strion",
+  "bugs": "https://github.com/hai-x/strion/issues",
+  "os": [
+    "linux"
+  ],
+  "libc": [
+    "glibc"
+  ]
+}

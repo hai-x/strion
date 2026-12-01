@@ -1,6 +1,7 @@
 [package]
-name = "fms_regexp"
+name = "strion_regexp"
 version = "0.1.0"
+publish = false
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

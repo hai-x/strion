@@ -1,5 +1,6 @@
-# fast-magic-string
+# strion
 
+A fast string manipulator with source map generation.
 Rust version of [magic-string](https://github.com/Rich-Harris/magic-string).
 Inspired by [magic-string-rs](https://github.com/h-a-n-a/magic-string-rs).
 
@@ -52,11 +53,11 @@ Inspired by [magic-string-rs](https://github.com/h-a-n-a/magic-string-rs).
 
     node: 18.15.0
     magic-string: 0.30.17
-    fast-magic-string: workspace
+    strion: workspace
 
 ### Output
 
-| Task Name         | ops/sec | Average Time (ns) | Margin  | Samples |
-| ----------------- | ------- | ----------------- | ------- | ------- |
-| magic-string      | 1,206   | 828588.7028143657 | ±15.48% | 123     |
-| fast-magic-string | 1,698   | 588664.5233908365 | ±9.24%  | 172     |
+| Task Name    | ops/sec | Average Time (ns) | Margin  | Samples |
+| ------------ | ------- | ----------------- | ------- | ------- |
+| magic-string | 1,206   | 828588.7028143657 | ±15.48% | 123     |
+| strion       | 1,698   | 588664.5233908365 | ±9.24%  | 172     |

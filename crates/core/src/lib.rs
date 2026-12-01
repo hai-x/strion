@@ -1,32 +1,28 @@
-#[deny(clippy::inherent_to_string)]
+pub mod chunk;
 pub mod error;
 pub mod locator;
 pub mod result;
+pub mod sourcemap;
 pub mod utils;
 
-use crate::{
-  error::{Error, FmsErrType},
-  fms_sourcemap::{
-    bit_set::BitSet,
-    mappings::{MappingsFacade, SOURCE_INDEX},
-    DecodedMap, SourceMap, SOURCEMAP_VERSION,
+use std::{cell::OnceCell, collections::HashMap};
+
+use chunk::{Chunk, NONE};
+use error::{Error, StrionErrType};
+use locator::Locator;
+use result::Result;
+use sourcemap::{
+  bit_set::BitSet,
+  mappings::{
+    utf16_len, DecodedSink, EncodedSink, FlatDecodedSink, MappingSink, MappingsBuilder,
+    SOURCE_INDEX,
   },
-  locator::Locator,
-  result::Result,
-  utils::{guess_indent, match_all, normalize_range, slice_string},
+  DecodedMap, FlatDecodedMap, SourceMap, SOURCEMAP_VERSION,
 };
-
-#[macro_use(concat_string)]
-extern crate fms_utils;
-
-use std::{cell::RefCell, collections::HashMap, rc::Rc, str, vec};
-
-pub use fms_sourcemap;
-
-pub mod chunk;
-use chunk::Chunk;
-use fms_utils::path::get_relative_path;
-use regex::{Captures, Regex};
+use utils::{
+  cached_regex, expand_replacement, get_relative_path, guess_indent, has_non_space, is_js_space,
+  normalize_range,
+};
 
 #[derive(Clone)]
 pub struct GenerateMapOptions {
@@ -95,53 +91,343 @@ pub struct IndentOptions {
   pub indent_start: Option<bool>,
 }
 
-#[allow(non_camel_case_types)]
+/// Leading / trailing run matcher used by `trim*`
+enum Trimmer {
+  Space,
+  LineBreak,
+  Regex(regex::Regex),
+}
+
+impl Trimmer {
+  fn new(char_type: Option<&str>, start: bool) -> Result<Self> {
+    Ok(match char_type {
+      None | Some("\\s") => Trimmer::Space,
+      Some("[\\r\\n]") => Trimmer::LineBreak,
+      Some(t) => {
+        let pat = if start {
+          format!("^{t}+")
+        } else {
+          format!("{t}+$")
+        };
+        Trimmer::Regex(cached_regex(&pat)?)
+      }
+    })
+  }
+
+  /// bytes to strip from the front
+  #[inline]
+  fn start_len(&self, s: &str) -> usize {
+    match self {
+      Trimmer::Space => s.len() - s.trim_start_matches(is_js_space).len(),
+      Trimmer::LineBreak => s.len() - s.trim_start_matches(['\r', '\n']).len(),
+      Trimmer::Regex(re) => re.find(s).map(|m| m.end()).unwrap_or(0),
+    }
+  }
+
+  /// bytes to strip from the back
+  #[inline]
+  fn end_len(&self, s: &str) -> usize {
+    match self {
+      Trimmer::Space => s.len() - s.trim_end_matches(is_js_space).len(),
+      Trimmer::LineBreak => s.len() - s.trim_end_matches(['\r', '\n']).len(),
+      Trimmer::Regex(re) => re.find(s).map(|m| s.len() - m.start()).unwrap_or(0),
+    }
+  }
+}
+
+#[inline]
+fn strip_start(s: &mut String, t: &Trimmer) {
+  let n = t.start_len(s);
+  if n > 0 {
+    s.drain(..n);
+  }
+}
+
+#[inline]
+fn strip_end(s: &mut String, t: &Trimmer) {
+  let n = t.end_len(s);
+  if n > 0 {
+    let len = s.len();
+    s.truncate(len - n);
+  }
+}
+
+/// Port of `str.replace(/^[^\r\n]/gm, replacer)`
+fn indent_string(s: &str, indent: &str, should_indent: &mut bool) -> String {
+  let bytes = s.as_bytes();
+  let lines = memchr::memchr_iter(b'\n', bytes).count() + 1;
+  let mut out = String::with_capacity(s.len() + indent.len() * lines);
+  let mut line_start = 0usize;
+  loop {
+    if line_start < bytes.len() {
+      let b = bytes[line_start];
+      if b != b'\r' && b != b'\n' {
+        if *should_indent {
+          out.push_str(indent);
+        } else {
+          *should_indent = true;
+        }
+      }
+    }
+    match memchr::memchr(b'\n', &bytes[line_start..]) {
+      Some(p) => {
+        out.push_str(&s[line_start..line_start + p + 1]);
+        line_start += p + 1;
+      }
+      None => {
+        out.push_str(&s[line_start..]);
+        break;
+      }
+    }
+  }
+  out
+}
+
+/// Positions inside `[start, end)` of `bytes` that get an indent
+fn indent_positions(
+  bytes: &[u8],
+  start: usize,
+  end: usize,
+  should_indent: &mut bool,
+  excluded: Option<&[bool]>,
+) -> Vec<u32> {
+  let mut out = Vec::new();
+  match excluded {
+    Some(ex) => {
+      let mut i = start;
+      while i < end {
+        if !ex.get(i).copied().unwrap_or(false) {
+          let b = bytes[i];
+          if b == b'\n' {
+            *should_indent = true;
+          } else if b != b'\r' && *should_indent {
+            *should_indent = false;
+            out.push(i as u32);
+          }
+        }
+        i += 1;
+      }
+    }
+    None => {
+      let mut i = start;
+      loop {
+        if *should_indent {
+          // skip line breaks
+          while i < end && (bytes[i] == b'\n' || bytes[i] == b'\r') {
+            i += 1;
+          }
+          if i >= end {
+            break;
+          }
+          *should_indent = false;
+          out.push(i as u32);
+          i += 1;
+        } else {
+          match memchr::memchr(b'\n', &bytes[i..end]) {
+            Some(p) => {
+              *should_indent = true;
+              i += p + 1;
+            }
+            None => break,
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+struct Utf16Entry {
+  t: u32,
+  b: u32,
+  t_end: u32,
+  b_end: u32,
+}
+
+/// UTF-16 <-> byte offset translation (non-ascii chars only)
+pub struct Utf16Map {
+  entries: Vec<Utf16Entry>,
+  pub utf16_len: u32,
+}
+
+impl Utf16Map {
+  pub fn build(s: &str) -> Self {
+    let mut entries = Vec::new();
+    let mut t = 0u32;
+    for (b, ch) in s.char_indices() {
+      let bl = ch.len_utf8() as u32;
+      let tl = ch.len_utf16() as u32;
+      if bl > 1 {
+        entries.push(Utf16Entry {
+          t,
+          b: b as u32,
+          t_end: t + tl,
+          b_end: b as u32 + bl,
+        });
+      }
+      t += tl;
+    }
+    Self {
+      entries,
+      utf16_len: t,
+    }
+  }
+
+  #[inline]
+  pub fn to_byte(&self, u: u32) -> u32 {
+    match self.entries.binary_search_by(|e| e.t.cmp(&u)) {
+      Ok(i) => self.entries[i].b,
+      Err(0) => u,
+      Err(i) => {
+        let e = &self.entries[i - 1];
+        if u < e.t_end {
+          e.b
+        } else {
+          e.b_end + (u - e.t_end)
+        }
+      }
+    }
+  }
+
+  #[inline]
+  pub fn to_utf16(&self, b: u32) -> u32 {
+    match self.entries.binary_search_by(|e| e.b.cmp(&b)) {
+      Ok(i) => self.entries[i].t,
+      Err(0) => b,
+      Err(i) => {
+        let e = &self.entries[i - 1];
+        if b < e.b_end {
+          e.t
+        } else {
+          e.t_end + (b - e.b_end)
+        }
+      }
+    }
+  }
+}
+
 pub struct MagicString {
   pub original: String,
   pub intro: String,
   pub outro: String,
-  pub start_index_chunk_map: HashMap<u32, Rc<RefCell<Chunk>>>,
-  pub end_index_chunk_map: HashMap<u32, Rc<RefCell<Chunk>>>,
 
-  last_searched_chunk: Rc<RefCell<Chunk>>,
-  first_chunk: Rc<RefCell<Chunk>>,
-  last_chunk: Rc<RefCell<Chunk>>,
+  chunks: Vec<Chunk>,
+  first_chunk: u32,
+  last_chunk: u32,
+  last_searched_chunk: u32,
+  /// chunk ending at `original.len()` (original order)
+  last_orig: u32,
+  /// upper bound of inserted bytes; sizes `to_string`
+  extra_len: usize,
   stored_names: Vec<String>,
   ignore_list: bool,
   sourcemap_locations: BitSet,
   indent_str: Option<String>,
-  _locator: Locator,
-  _raw_options: MagicStringOptions,
+  locator: OnceCell<Locator>,
+  is_ascii: bool,
+  utf16: OnceCell<Utf16Map>,
+  raw_options: MagicStringOptions,
 }
 
 impl MagicString {
-  pub fn new(str: &str, options: Option<MagicStringOptions>) -> Self {
+  pub fn new(original: impl Into<String>, options: Option<MagicStringOptions>) -> Self {
+    let original: String = original.into();
     let options = options.unwrap_or_default();
-    let chunk = Rc::new(RefCell::new(Chunk::new(
-      0,
-      str.len().try_into().unwrap(),
-      str,
-    )));
-    let init_start_index_chunk_map: Vec<(u32, Rc<RefCell<Chunk>>)> = vec![(0, chunk.clone())];
-    let init_end_index_chunk_map: Vec<(u32, Rc<RefCell<Chunk>>)> =
-      vec![(str.len().try_into().unwrap(), chunk.clone())];
+    let len = original.len() as u32;
+    let is_ascii = original.is_ascii();
     Self {
-      original: str.to_string(),
-      intro: String::default(),
-      outro: String::default(),
-      start_index_chunk_map: init_start_index_chunk_map.into_iter().collect(),
-      end_index_chunk_map: init_end_index_chunk_map.into_iter().collect(),
-
-      last_searched_chunk: Rc::clone(&chunk),
-      first_chunk: Rc::clone(&chunk),
-      last_chunk: Rc::clone(&chunk),
-      stored_names: vec![],
+      original,
+      intro: String::new(),
+      outro: String::new(),
+      chunks: vec![Chunk::new(0, len)],
+      first_chunk: 0,
+      last_chunk: 0,
+      last_searched_chunk: 0,
+      last_orig: 0,
+      extra_len: 0,
+      stored_names: Vec::new(),
       ignore_list: options.ignore_list.unwrap_or_default(),
       sourcemap_locations: BitSet::new(None),
       indent_str: None,
-      _locator: Locator::new(str),
-      _raw_options: options,
+      locator: OnceCell::new(),
+      is_ascii,
+      utf16: OnceCell::new(),
+      raw_options: options,
     }
+  }
+
+  #[inline]
+  fn locator(&self) -> &Locator {
+    self.locator.get_or_init(|| Locator::new(&self.original))
+  }
+
+  #[inline]
+  fn utf16_map(&self) -> &Utf16Map {
+    self.utf16.get_or_init(|| Utf16Map::build(&self.original))
+  }
+
+  /// true when the original is pure ascii
+  #[inline]
+  pub fn is_ascii(&self) -> bool {
+    self.is_ascii
+  }
+
+  /// JS (UTF-16) index -> byte index; negatives wrap on the UTF-16 length
+  pub fn js_index_to_byte(&self, index: i32) -> i32 {
+    if self.is_ascii {
+      return index;
+    }
+    let map = self.utf16_map();
+    let len = map.utf16_len as i64;
+    let mut i = index as i64;
+    if len > 0 {
+      while i < 0 {
+        i += len;
+      }
+    }
+    if i < 0 {
+      return index;
+    }
+    if i >= len {
+      return (self.original.len() as i64 + (i - len)).min(i32::MAX as i64) as i32;
+    }
+    map.to_byte(i as u32) as i32
+  }
+
+  /// byte index -> JS (UTF-16) index
+  pub fn byte_to_js_index(&self, index: u32) -> u32 {
+    if self.is_ascii {
+      return index;
+    }
+    let map = self.utf16_map();
+    if index as usize >= self.original.len() {
+      return map.utf16_len + (index - self.original.len() as u32);
+    }
+    map.to_utf16(index)
+  }
+
+  /// (line, utf16 column) of a byte index
+  fn locate_js(&self, index: u32, hint: &mut usize) -> (u32, u32) {
+    let (line, line_start) = self.locator().line_of(index, hint);
+    if self.is_ascii {
+      return (line, index - line_start);
+    }
+    let col = self
+      .original
+      .get(line_start as usize..index as usize)
+      .map(utf16_len)
+      .unwrap_or(index - line_start);
+    (line, col)
+  }
+
+  #[inline]
+  fn chunk(&self, idx: u32) -> &Chunk {
+    &self.chunks[idx as usize]
+  }
+
+  #[inline]
+  fn chunk_mut(&mut self, idx: u32) -> &mut Chunk {
+    &mut self.chunks[idx as usize]
   }
 
   pub fn add_sourcemap_location(&mut self, index: u32) -> &Self {
@@ -150,212 +436,281 @@ impl MagicString {
   }
 
   pub fn append(&mut self, str: &str) -> Result<&mut Self> {
-    self.outro = concat_string!(self.outro, str);
+    self.extra_len += str.len();
+    self.outro.push_str(str);
+    Ok(self)
+  }
+
+  pub fn prepend(&mut self, str: &str) -> Result<&mut Self> {
+    self.extra_len += str.len();
+    self.intro.insert_str(0, str);
     Ok(self)
   }
 
   pub fn append_left(&mut self, index: u32, content: &str) -> Result<&mut Self> {
-    self._split(index)?;
-    if let Some(chunk) = self.end_index_chunk_map.get(&index) {
-      let mut chunk = chunk.borrow_mut();
-      chunk.append_left(content);
+    self.extra_len += content.len();
+    let (ending, _) = self.split(index)?;
+    if ending != NONE {
+      self.chunk_mut(ending).append_left(content);
     } else {
       self.intro.push_str(content);
-    };
+    }
     Ok(self)
   }
 
   pub fn append_right(&mut self, index: u32, content: &str) -> Result<&mut Self> {
-    self._split(index)?;
-    if let Some(chunk) = self.start_index_chunk_map.get(&index) {
-      let mut chunk: std::cell::RefMut<'_, Chunk> = chunk.borrow_mut();
-      chunk.append_right(content);
+    self.extra_len += content.len();
+    let (_, starting) = self.split(index)?;
+    if starting != NONE {
+      self.chunk_mut(starting).append_right(content);
     } else {
-      self.intro.push_str(content);
-    };
+      self.outro.push_str(content);
+    }
+    Ok(self)
+  }
+
+  pub fn prepend_left(&mut self, index: u32, content: &str) -> Result<&mut Self> {
+    self.extra_len += content.len();
+    let (ending, _) = self.split(index)?;
+    if ending != NONE {
+      self.chunk_mut(ending).prepend_left(content);
+    } else {
+      self.intro.insert_str(0, content);
+    }
+    Ok(self)
+  }
+
+  pub fn prepend_right(&mut self, index: u32, content: &str) -> Result<&mut Self> {
+    self.extra_len += content.len();
+    let (_, starting) = self.split(index)?;
+    if starting != NONE {
+      self.chunk_mut(starting).prepend_right(content);
+    } else {
+      self.outro.insert_str(0, content);
+    }
     Ok(self)
   }
 
   pub fn _clone(&self) -> MagicString {
-    let mut cloned = MagicString::new(self.original.as_str(), Some(self._raw_options.clone()));
-    cloned.first_chunk = Rc::new(RefCell::new(self.first_chunk.borrow().self_clone()));
-    cloned.last_chunk = Rc::clone(&cloned.first_chunk);
-    cloned.last_searched_chunk = Rc::clone(&cloned.first_chunk);
+    MagicString {
+      original: self.original.clone(),
+      intro: self.intro.clone(),
+      outro: self.outro.clone(),
+      chunks: self.chunks.clone(),
+      first_chunk: self.first_chunk,
+      last_chunk: self.last_chunk,
+      last_searched_chunk: self.first_chunk,
+      last_orig: self.last_orig,
+      extra_len: self.extra_len,
+      stored_names: Vec::new(),
+      ignore_list: self.ignore_list,
+      sourcemap_locations: self.sourcemap_locations.clone(),
+      indent_str: None,
+      locator: OnceCell::new(),
+      is_ascii: self.is_ascii,
+      utf16: OnceCell::new(),
+      raw_options: self.raw_options.clone(),
+    }
+  }
 
-    let mut original_chunk = Some(Rc::clone(&self.first_chunk));
-    let mut cloned_chunk = Some(Rc::clone(&cloned.first_chunk));
+  fn walk_mappings<S: MappingSink>(&self, sink: &mut S, hires: bool) {
+    let original = self.original.as_str();
+    let names: Option<HashMap<&str, u32>> = if self.stored_names.is_empty() {
+      None
+    } else {
+      Some(
+        self
+          .stored_names
+          .iter()
+          .enumerate()
+          .map(|(i, n)| (n.as_str(), i as u32))
+          .collect(),
+      )
+    };
+    let locations = if self.sourcemap_locations.is_empty() {
+      None
+    } else {
+      Some(&self.sourcemap_locations)
+    };
+    let mut m = MappingsBuilder::new(sink, hires, self.is_ascii);
+    m.advance(&self.intro);
 
-    while let Some(o) = original_chunk {
-      if let Some(c) = cloned_chunk {
-        // update `cloned chunk`
-        cloned
-          .start_index_chunk_map
-          .insert(c.borrow().start, Rc::clone(&c));
-        cloned
-          .end_index_chunk_map
-          .insert(c.borrow().end, Rc::clone(&c));
-
-        // update `next cloned chunk`
-        let original_next = o.borrow().next.clone();
-        let cloned_next = if original_next.is_some() {
-          let mut cloned_next = original_next.unwrap().borrow().self_clone();
-          cloned_next.previous = Some(c.clone());
-          Some(Rc::new(RefCell::new(cloned_next)))
+    let mut hint = 0usize;
+    let mut idx = self.first_chunk;
+    while idx != NONE {
+      let c = self.chunk(idx);
+      let (line, column) = self.locate_js(c.start, &mut hint);
+      if !c.intro.is_empty() {
+        m.advance(&c.intro);
+      }
+      if c.edited {
+        let name = if c.store_name {
+          names
+            .as_ref()
+            .and_then(|n| n.get(c.original(original)).copied())
         } else {
           None
         };
-
-        // connect `cloned chunk` and `next cloned chunk`
-        cloned_chunk = if cloned_next.is_some() {
-          c.borrow_mut().next = cloned_next.clone();
-          cloned.last_chunk = Rc::clone(&cloned_next.clone().unwrap());
-          cloned_next.clone()
-        } else {
-          None
-        }
+        m.add_edit(c.content(original), line, column, name);
+      } else {
+        m.add_unedited_chunk(original, c.start, c.end, line, column, locations);
       }
-      original_chunk = o.borrow().next.clone();
+      if !c.outro.is_empty() {
+        m.advance(&c.outro);
+      }
+      idx = c.next;
     }
+  }
 
-    cloned.intro = self.intro.clone();
-    cloned.outro = self.outro.clone();
-    cloned.sourcemap_locations = self.sourcemap_locations.clone();
-    cloned
+  fn map_meta(
+    &self,
+    options: &GenerateMapOptions,
+  ) -> (
+    Option<String>,
+    Vec<String>,
+    Option<Vec<String>>,
+    Option<Vec<u8>>,
+  ) {
+    let file = options
+      .file
+      .as_deref()
+      .filter(|f| !f.is_empty())
+      .and_then(|f| f.split(['/', '\\']).last().map(String::from));
+    let file_opt = options.file.as_deref().unwrap_or("");
+    let sources = vec![match options.source.as_deref() {
+      Some(source) if !source.is_empty() => get_relative_path(file_opt, source),
+      _ => file_opt.to_owned(),
+    }];
+    let sources_content = if options.include_content.unwrap_or(false) {
+      Some(vec![self.original.clone()])
+    } else {
+      None
+    };
+    let ignore = if self.ignore_list {
+      Some(vec![SOURCE_INDEX])
+    } else {
+      None
+    };
+    (file, sources, sources_content, ignore)
   }
 
   pub fn generate_map(&self, options: Option<GenerateMapOptions>) -> Result<SourceMap> {
-    let decoded_map = self.generate_decoded_map(options)?;
-    Ok(SourceMap::from_decoded_map(decoded_map)?)
+    let options = options.unwrap_or_default();
+    let mut sink = EncodedSink::new();
+    self.walk_mappings(&mut sink, options.hires.unwrap_or(false));
+    let (file, sources, sources_content, x_google_ignore_list) = self.map_meta(&options);
+    Ok(SourceMap {
+      version: SOURCEMAP_VERSION,
+      file,
+      source_root: options.source_root,
+      sources,
+      sources_content,
+      names: self.stored_names.clone(),
+      mappings: sink.finish(),
+      x_google_ignoreList: x_google_ignore_list,
+    })
   }
 
   pub fn generate_decoded_map(&self, options: Option<GenerateMapOptions>) -> Result<DecodedMap> {
-    let GenerateMapOptions {
-      file,
-      source,
-      hires,
-      include_content,
-      source_root,
-    } = options.unwrap_or_default();
-    let hires = hires.unwrap_or_default();
-    let mut facade = MappingsFacade::new(hires, &self.sourcemap_locations);
-    facade.advance(self.intro.as_str());
-
-    Chunk::each_next(Rc::clone(&self.first_chunk), |chunk| {
-      let loc = self._locator.locate(chunk.borrow().start as usize);
-      if let Some((o_line, o_column)) = loc {
-        facade.add_mappings(
-          self.original.as_str(),
-          chunk.borrow().content.as_str(),
-          chunk.borrow().intro.as_str(),
-          chunk.borrow().outro.as_str(),
-          (o_line as u32, o_column as u32),
-          (chunk.borrow().start, chunk.borrow().end),
-          chunk.borrow().is_edited(),
-          self
-            .stored_names
-            .binary_search(&chunk.borrow().original)
-            .unwrap_or(usize::MAX),
-        );
-      }
-      Ok(false)
-    })?;
-    facade.advance(self.outro.as_str());
-
+    let options = options.unwrap_or_default();
+    let mut sink = DecodedSink::new();
+    self.walk_mappings(&mut sink, options.hires.unwrap_or(false));
+    let (file, sources, sources_content, x_google_ignore_list) = self.map_meta(&options);
     Ok(DecodedMap {
       version: SOURCEMAP_VERSION,
-      file: file
-        .as_ref()
-        .and_then(|x| x.split(&['/', '\\'][..]).last().map(String::from)),
-      sources: vec![source
-        .as_ref()
-        .map(|x| get_relative_path(&file.unwrap_or_default(), x))
-        .unwrap_or_default()],
-      sources_content: include_content.and_then(|x| {
-        if x {
-          Some(vec![self.original.to_owned()])
-        } else {
-          None
-        }
-      }),
-      source_root,
-      names: self.stored_names.to_owned(),
-      mappings: facade.get(),
-      x_google_ignoreList: if self.ignore_list {
-        Some(vec![SOURCE_INDEX])
-      } else {
-        None
-      },
+      file,
+      source_root: options.source_root,
+      sources,
+      sources_content,
+      names: self.stored_names.clone(),
+      mappings: sink.finish(),
+      x_google_ignoreList: x_google_ignore_list,
+    })
+  }
+
+  pub fn generate_decoded_map_flat(
+    &self,
+    options: Option<GenerateMapOptions>,
+  ) -> Result<FlatDecodedMap> {
+    let options = options.unwrap_or_default();
+    let mut sink = FlatDecodedSink::new();
+    self.walk_mappings(&mut sink, options.hires.unwrap_or(false));
+    let (file, sources, sources_content, x_google_ignore_list) = self.map_meta(&options);
+    Ok(FlatDecodedMap {
+      version: SOURCEMAP_VERSION,
+      file,
+      source_root: options.source_root,
+      sources,
+      sources_content,
+      names: self.stored_names.clone(),
+      mappings: sink.finish(),
+      x_google_ignoreList: x_google_ignore_list,
     })
   }
 
   pub fn _move(&mut self, start: i32, end: i32, index: u32) -> Result<&mut Self> {
-    let (_start, _end) = normalize_range(self.original.as_str(), start, end)?;
+    let (start, end) = normalize_range(self.original.len(), start, end)?;
 
-    if index >= _start && index <= _end {
+    if index >= start && index <= end {
       return Err(Error::from_reason(
-        FmsErrType::Range,
+        StrionErrType::Range,
         "Cannot move a selection inside itself",
       ));
     }
 
-    self._split(_start)?;
-    self._split(_end)?;
-    self._split(index)?;
+    let (_, first) = self.split(start)?;
+    let (last, _) = self.split(end)?;
+    let (_, new_right) = self.split(index)?;
 
-    let first = self
-      .start_index_chunk_map
-      .get(&_start)
-      .map(Rc::clone)
-      .unwrap();
-    let last = self.end_index_chunk_map.get(&_end).map(Rc::clone).unwrap();
+    if first == NONE || last == NONE {
+      return Ok(self);
+    }
 
-    let old_left = first.borrow().clone().previous;
-    let old_right = last.borrow().clone().next;
+    let old_left = self.chunk(first).previous;
+    let old_right = self.chunk(last).next;
 
-    let new_right = self.start_index_chunk_map.get(&index).map(Rc::clone);
-    let new_left = match new_right.clone() {
-      Some(l) => Rc::clone(&l).borrow().clone().previous,
-      None => Some(Rc::clone(&self.last_chunk)),
+    if new_right == NONE && last == self.last_chunk {
+      return Ok(self);
+    }
+    let new_left = if new_right != NONE {
+      self.chunk(new_right).previous
+    } else {
+      self.last_chunk
     };
 
-    let _old_left = old_left.clone();
-
-    match old_left {
-      Some(old_left) => {
-        old_left.borrow_mut().next = old_right.clone();
-      }
-      None => self.first_chunk = old_right.clone().unwrap(),
+    if old_left != NONE {
+      self.chunk_mut(old_left).next = old_right;
+    }
+    if old_right != NONE {
+      self.chunk_mut(old_right).previous = old_left;
     }
 
-    match old_right {
-      Some(old_right) => old_right.borrow_mut().previous = _old_left,
-      None => self.last_chunk = _old_left.unwrap(),
+    if new_left != NONE {
+      self.chunk_mut(new_left).next = first;
+    }
+    if new_right != NONE {
+      self.chunk_mut(new_right).previous = last;
     }
 
-    match new_left {
-      Some(new_left) => {
-        new_left.borrow_mut().next = Some(Rc::clone(&first));
-        first.borrow_mut().previous = Some(new_left);
-      }
-      None => {
-        let first = Rc::clone(&first);
-        self.first_chunk.borrow_mut().previous = Some(Rc::clone(&first));
-        last.borrow_mut().next = Some(Rc::clone(&self.first_chunk));
-        self.first_chunk = first;
+    if self.chunk(first).previous == NONE {
+      self.first_chunk = self.chunk(last).next;
+    }
+    if self.chunk(last).next == NONE {
+      self.last_chunk = self.chunk(first).previous;
+      if self.last_chunk != NONE {
+        let lc = self.last_chunk;
+        self.chunk_mut(lc).next = NONE;
       }
     }
 
-    match new_right {
-      Some(new_right) => {
-        new_right.borrow_mut().previous = Some(Rc::clone(&last));
-        last.borrow_mut().next = Some(new_right);
-      }
-      None => {
-        self.last_chunk.borrow_mut().next = Some(Rc::clone(&last));
-        first.borrow_mut().previous = Some(Rc::clone(&self.last_chunk));
-        last.borrow_mut().next = None;
-        self.last_chunk = Rc::clone(&last);
-      }
+    self.chunk_mut(first).previous = new_left;
+    self.chunk_mut(last).next = new_right;
+
+    if new_left == NONE {
+      self.first_chunk = first;
+    }
+    if new_right == NONE {
+      self.last_chunk = last;
     }
 
     Ok(self)
@@ -382,201 +737,176 @@ impl MagicString {
   ) -> Result<&mut Self> {
     let option = options.unwrap_or_default();
     let store_name = option.store_name.unwrap_or_default();
-    let content_only = option.content_only.unwrap_or_default();
+    let overwrite = option.overwrite.unwrap_or_default();
 
-    let (_start, _end) = normalize_range(self.original.as_str(), start, end)?;
+    let (start, end) = normalize_range(self.original.len(), start, end)?;
 
-    if _start == _end {
+    if start == end {
       return Err(Error::from_reason(
-        FmsErrType::Range,
+        StrionErrType::Range,
         "Cannot overwrite a zero-length range – use appendLeft or prependRight instead",
       ));
     }
 
-    self._split(_start)?;
-    self._split(_end)?;
+    let (_, first) = self.split(start)?;
+    let (last, _) = self.split(end)?;
+    self.extra_len += content.len();
 
     if store_name {
-      let original = self.original.clone();
-      self
-        .stored_names
-        .push(slice_string(original, _start as usize, _end as usize));
+      if let Some(name) = self.original.get(start as usize..end as usize) {
+        if !self.stored_names.iter().any(|n| n == name) {
+          self.stored_names.push(name.to_owned());
+        }
+      }
     }
 
-    let first = self.start_index_chunk_map.get(&_start);
-    let last = self.end_index_chunk_map.get(&_end);
-
-    if first.is_some() && last.is_some() {
-      let first = Rc::clone(first.unwrap());
-      first
-        .borrow_mut()
-        .edit(content, store_name, !option.overwrite.unwrap_or(false));
-      let last = Rc::clone(last.unwrap());
-      let mut cur = Some(first);
-      while cur.is_some() && cur.clone().unwrap() != last {
-        let c = cur.as_ref().unwrap();
-        if c.borrow().next.as_ref() != self.start_index_chunk_map.get(&c.borrow().end) {
+    if first != NONE {
+      let mut chunk = first;
+      while chunk != last {
+        let c = self.chunk(chunk);
+        if c.next != c.orig_next || c.next == NONE {
           return Err(Error::from_reason(
-            FmsErrType::Overwrite,
+            StrionErrType::Overwrite,
             "Cannot overwrite across a split point",
           ));
         }
-        let next = c.borrow().next.clone();
-        next.clone().unwrap().borrow_mut().edit("", false, false);
-        cur = next;
+        chunk = c.next;
+        self.chunk_mut(chunk).edit("", false, false);
       }
-    } else {
-      let mut new_chunk = Chunk::new(_start, _end, "");
-      new_chunk.edit(content, store_name, content_only);
-
-      if let Some(_last) = last {
-        new_chunk.previous = Some(Rc::clone(_last));
-        _last.borrow_mut().next = Some(Rc::new(RefCell::new(new_chunk)))
-      }
+      self.chunk_mut(first).edit(content, store_name, !overwrite);
+    } else if last != NONE {
+      // must be inserting at the end
+      let mut new_chunk = Chunk::new(start, end);
+      new_chunk.edit(content, store_name, false);
+      let idx = self.chunks.len() as u32;
+      new_chunk.previous = last;
+      self.chunks.push(new_chunk);
+      self.chunk_mut(last).next = idx;
     }
 
-    Ok(self)
-  }
-
-  pub fn prepend(&mut self, str: &str) -> Result<&mut Self> {
-    self.intro = concat_string!(str, self.intro);
-    Ok(self)
-  }
-
-  pub fn prepend_left(&mut self, index: u32, content: &str) -> Result<&mut Self> {
-    self._split(index)?;
-    if let Some(chunk) = self.end_index_chunk_map.get(&index) {
-      let mut chunk: std::cell::RefMut<'_, Chunk> = chunk.borrow_mut();
-      chunk.prepend_left(content);
-    } else {
-      self.intro.push_str(content);
-    };
-    Ok(self)
-  }
-
-  pub fn prepend_right(&mut self, index: u32, content: &str) -> Result<&mut Self> {
-    self._split(index)?;
-    if let Some(chunk) = self.start_index_chunk_map.get(&index) {
-      let mut chunk: std::cell::RefMut<'_, Chunk> = chunk.borrow_mut();
-      chunk.prepend_right(content);
-    } else {
-      self.intro.push_str(content);
-    };
     Ok(self)
   }
 
   pub fn remove(&mut self, start: i32, end: i32) -> Result<&Self> {
-    let (_start, _end) = normalize_range(self.original.as_str(), start, end)?;
+    let (start, end) = normalize_range(self.original.len(), start, end)?;
 
-    if _start == _end {
+    if start == end {
       return Ok(self);
     }
 
-    self._split(_start)?;
-    self._split(_end)?;
+    let (_, first) = self.split(start)?;
+    self.split(end)?;
 
-    let first = self.start_index_chunk_map.get(&_start);
-    let last = self.end_index_chunk_map.get(&_end);
-    if last.is_some() {
-      if let Some(cur) = first.map(Rc::clone) {
-        let _ = Chunk::each_next(cur, |chunk| {
-          if chunk.borrow().end > _end {
-            Ok(true)
-          } else {
-            chunk.borrow_mut().edit("", false, false);
-            Ok(false)
-          }
-        });
-      }
+    let mut chunk = first;
+    while chunk != NONE {
+      let ch = self.chunk_mut(chunk);
+      ch.intro.clear();
+      ch.outro.clear();
+      ch.edit("", false, false);
+      chunk = if end > ch.end { ch.orig_next } else { NONE };
     }
     Ok(self)
   }
 
   pub fn reset(&mut self, start: i32, end: i32) -> Result<&Self> {
-    let (_start, _end) = normalize_range(self.original.as_str(), start, end)?;
-    if _start == _end {
+    let (start, end) = normalize_range(self.original.len(), start, end)?;
+    if start == end {
       return Ok(self);
     }
-    self._split(_start)?;
-    self._split(_end)?;
-    let mut first = self.start_index_chunk_map.get(&_start).map(Rc::clone);
-    while let Some(c) = first {
-      c.borrow_mut().reset();
-      first = if _end > c.borrow().end {
-        self
-          .start_index_chunk_map
-          .get(&c.borrow().end)
-          .map(Rc::clone)
-      } else {
-        None
-      }
+    let (_, first) = self.split(start)?;
+    self.split(end)?;
+
+    let mut chunk = first;
+    while chunk != NONE {
+      let ch = self.chunk_mut(chunk);
+      ch.reset();
+      chunk = if end > ch.end { ch.orig_next } else { NONE };
     }
     Ok(self)
   }
 
   pub fn slice(&self, start: i32, end: i32) -> Result<String> {
-    let (_start, _end) = normalize_range(self.original.as_str(), start, end)?;
-    let mut s = String::new();
-    let mut chunk = Some(Rc::clone(&self.first_chunk));
-    while let Some(cur) = chunk.clone() {
-      if cur.borrow().start > _start || cur.borrow().end <= _start {
-        if cur.borrow().start < _end && cur.borrow().end >= _end {
-          return Ok(s);
-        }
-        chunk = cur.borrow().next.as_ref().map(Rc::clone);
-      } else {
+    let (start, end) = normalize_range(self.original.len(), start, end)?;
+    let original = self.original.as_str();
+    let mut result = String::new();
+
+    // find start chunk
+    let mut idx = self.first_chunk;
+    while idx != NONE {
+      let c = self.chunk(idx);
+      if !(c.start > start || c.end <= start) {
         break;
       }
+      // found end chunk before start
+      if c.start < end && c.end >= end {
+        return Ok(result);
+      }
+      idx = c.next;
     }
-    if let Some(cur) = chunk.clone() {
-      if cur.borrow().edited && cur.borrow().start != _start {
+
+    if idx != NONE && self.chunk(idx).edited && self.chunk(idx).start != start {
+      return Err(Error::from_reason(
+        StrionErrType::Slice,
+        &format!(
+          "Cannot use replaced character {} as slice start anchor.",
+          start
+        ),
+      ));
+    }
+
+    let start_chunk = idx;
+    while idx != NONE {
+      let c = self.chunk(idx);
+      if !c.intro.is_empty() && (start_chunk != idx || c.start == start) {
+        result.push_str(&c.intro);
+      }
+
+      let contains_end = c.start < end && c.end >= end;
+      if contains_end && c.edited && c.end != end {
         return Err(Error::from_reason(
-          FmsErrType::Slice,
-          format!(
-            "Cannot use replaced character {} as slice start anchor.",
-            _start
-          )
-          .as_str(),
+          StrionErrType::Slice,
+          &format!("Cannot use replaced character {} as slice end anchor.", end),
         ));
       }
-    }
-    let mut loop_idx = 0;
-    if let Some(cur) = chunk {
-      Chunk::each_next(cur, |c| {
-        if !c.borrow().intro.is_empty() && (loop_idx != 0 || c.borrow().start == _start) {
-          s.push_str(&c.borrow().intro);
-        }
-        let contains_end = c.borrow().start < _end && c.borrow().end >= _end;
-        if contains_end && c.borrow().edited && c.borrow().end != _end {
-          return Err(Error::from_reason(
-            FmsErrType::Slice,
-            format!(
-              "Cannot use replaced character {} as slice end anchor.",
-              _end
-            )
-            .as_str(),
-          ));
-        }
-        let slice_start = if loop_idx == 0 {
-          _start - c.borrow().start
-        } else {
-          0
-        };
-        let slice_end = if contains_end {
-          (c.borrow().content.len()) as u32 + _end - c.borrow().end
-        } else {
-          c.borrow().content.len() as u32
-        };
-        s.push_str(&c.borrow().content.as_str()[slice_start as usize..slice_end as usize]);
 
-        if !c.borrow().outro.is_empty() && (!contains_end || c.borrow().end == _end) {
-          s.push_str(&c.borrow().outro);
-        }
-        loop_idx += 1;
-        Ok(contains_end)
-      })?;
+      let content = c.content(original);
+      let len = content.len() as i64;
+      let slice_start = if start_chunk == idx {
+        (start - c.start) as i64
+      } else {
+        0
+      };
+      let slice_end = if contains_end {
+        len + end as i64 - c.end as i64
+      } else {
+        len
+      };
+      // JS String.prototype.slice clamping
+      let ss = if slice_start < 0 {
+        (len + slice_start).max(0)
+      } else {
+        slice_start.min(len)
+      } as usize;
+      let se = if slice_end < 0 {
+        (len + slice_end).max(0)
+      } else {
+        slice_end.min(len)
+      } as usize;
+      if ss < se {
+        result.push_str(content.get(ss..se).unwrap_or(""));
+      }
+
+      if !c.outro.is_empty() && (!contains_end || c.end == end) {
+        result.push_str(&c.outro);
+      }
+
+      if contains_end {
+        break;
+      }
+      idx = c.next;
     }
-    Ok(s)
+
+    Ok(result)
   }
 
   pub fn snip(&mut self, start: i32, end: i32) -> Result<MagicString> {
@@ -592,138 +922,216 @@ impl MagicString {
     options: Option<IndentOptions>,
   ) -> Result<&Self> {
     let options = options.unwrap_or_default();
-    let mut indent_str = indent_str.map(|s| s.to_string());
 
-    if indent_str.is_none() {
-      self._ensure_indent_str()?;
-      indent_str = self.indent_str.clone();
-    }
-
-    if let Some(ref s) = indent_str {
-      if s.is_empty() {
-        return Ok(self);
+    let indent_str = match indent_str {
+      Some(s) => s,
+      None => {
+        self.ensure_indent_str()?;
+        self.indent_str.clone().unwrap_or_else(|| "\t".to_string())
       }
+    };
+
+    if indent_str.is_empty() {
+      return Ok(self);
     }
 
-    let indent_str = indent_str.unwrap();
-
-    let exclusions = options.exclude;
-    let mut is_excluded_map = HashMap::new();
-
-    if let Some(exclusions) = exclusions {
+    let excluded: Option<Vec<bool>> = options.exclude.map(|exclusions| {
+      let mut v = vec![false; self.original.len() + 1];
       for exclusion in exclusions {
-        let start = exclusion[0];
-        let end = exclusion[1];
-        for i in start..end {
-          is_excluded_map.insert(i, true);
-        }
-      }
-    }
-
-    let mut should_indent_next_character = options.indent_start.unwrap_or(true);
-
-    let regexp = Regex::new(r"(?m)^[^\r\n]").unwrap();
-
-    self.intro = regexp
-      .replace_all(&self.intro, |caps: &regex::Captures| {
-        if should_indent_next_character {
-          concat_string!(indent_str, &caps[0])
-        } else {
-          should_indent_next_character = true;
-          caps[0].to_string()
-        }
-      })
-      .into_owned();
-
-    let mut char_index = 0;
-    let _ = Chunk::each_next(Rc::clone(&self.first_chunk), |chunk| {
-      let content = chunk.borrow().content.clone();
-      if chunk.borrow().is_edited() {
-        let is_excluded = is_excluded_map.get(&char_index).copied().unwrap_or(false);
-        if !is_excluded {
-          chunk.borrow_mut().content = regexp
-            .replace_all(&content, |caps: &regex::Captures| {
-              if should_indent_next_character {
-                concat_string!(indent_str, &caps[0])
-              } else {
-                should_indent_next_character = true;
-                caps[0].to_string()
-              }
-            })
-            .into_owned();
-          if !chunk.borrow().content.is_empty() {
-            should_indent_next_character =
-              chunk.borrow().content.chars().last().unwrap_or_default() == '\n'
+        if exclusion.len() >= 2 {
+          let hi = (exclusion[1] as usize).min(v.len());
+          for x in v.iter_mut().take(hi).skip(exclusion[0] as usize) {
+            *x = true;
           }
         }
-      } else {
-        char_index = chunk.borrow().start;
-        while char_index < chunk.borrow().end {
-          let is_excluded = is_excluded_map.get(&char_index).copied().unwrap_or(false);
-          if !is_excluded {
-            if let Some(char) = self.original.chars().nth(char_index as usize) {
-              if char == '\n' {
-                should_indent_next_character = true;
-              } else if char != '\r' && should_indent_next_character {
-                should_indent_next_character = false;
-                if char_index == chunk.borrow().start {
-                  chunk.borrow_mut().prepend_right(&indent_str);
-                } else {
-                  self._split(char_index)?;
-                  if let Some(next) = &chunk.borrow().next {
-                    next.borrow_mut().prepend_right(&indent_str);
-                  }
-                }
-              }
+      }
+      v
+    });
+    let is_excluded = |i: u32| -> bool {
+      excluded
+        .as_ref()
+        .map(|v| v.get(i as usize).copied().unwrap_or(false))
+        .unwrap_or(false)
+    };
+
+    let mut should_indent = options.indent_start.unwrap_or(true);
+
+    if !self.intro.is_empty() {
+      let new_intro = indent_string(&self.intro, &indent_str, &mut should_indent);
+      self.extra_len += new_intro.len() - self.intro.len();
+      self.intro = new_intro;
+    }
+
+    let mut char_index: u32 = 0;
+    let mut idx = self.first_chunk;
+    while idx != NONE {
+      let end = self.chunk(idx).end;
+
+      if self.chunk(idx).edited {
+        if !is_excluded(char_index) {
+          let c = self.chunk_mut(idx);
+          let mut grown = 0usize;
+          if let Some(content) = c.content.as_mut() {
+            if !content.is_empty() {
+              let new_content = indent_string(content, &indent_str, &mut should_indent);
+              should_indent = new_content.ends_with('\n');
+              grown = new_content.len() - content.len();
+              *content = new_content;
             }
           }
-          char_index += 1;
+          self.extra_len += grown;
+        }
+      } else {
+        let start = self.chunk(idx).start;
+        char_index = start;
+        let positions = indent_positions(
+          self.original.as_bytes(),
+          start as usize,
+          end as usize,
+          &mut should_indent,
+          excluded.as_deref(),
+        );
+        self.extra_len += positions.len() * indent_str.len();
+        for pos in positions {
+          if pos == self.chunk(idx).start {
+            self.chunk_mut(idx).prepend_right(&indent_str);
+          } else {
+            self.split_chunk(idx, pos)?;
+            idx = self.chunk(idx).next;
+            self.chunk_mut(idx).prepend_right(&indent_str);
+          }
         }
       }
-      Ok(false)
-    });
 
-    self.outro = regexp
-      .replace_all(&self.outro, |caps: &regex::Captures| {
-        if should_indent_next_character {
-          concat_string!(indent_str, &caps[0])
-        } else {
-          should_indent_next_character = true;
-          caps[0].to_string()
-        }
-      })
-      .into_owned();
+      char_index = self.chunk(idx).end;
+      idx = self.chunk(idx).next;
+    }
+    let _ = char_index;
+
+    if !self.outro.is_empty() {
+      let new_outro = indent_string(&self.outro, &indent_str, &mut should_indent);
+      self.extra_len += new_outro.len() - self.outro.len();
+      self.outro = new_outro;
+    }
 
     Ok(self)
   }
 
   pub fn is_empty(&self) -> bool {
-    self.to_string().trim().is_empty()
+    let original = self.original.as_str();
+    let mut idx = self.first_chunk;
+    while idx != NONE {
+      let c = self.chunk(idx);
+      if has_non_space(&c.intro) || has_non_space(c.content(original)) || has_non_space(&c.outro) {
+        return false;
+      }
+      idx = c.next;
+    }
+    true
   }
 
   pub fn trim(&mut self, char_type: Option<&str>) {
     self.trim_start(char_type).trim_end(char_type);
   }
 
+  /// Port of `Chunk.prototype.trimStart`
+  fn chunk_trim_start(&mut self, idx: u32, t: &Trimmer) -> bool {
+    strip_start(&mut self.chunk_mut(idx).intro, t);
+    if !self.chunk(idx).intro.is_empty() {
+      return true;
+    }
+    let c = self.chunk(idx);
+    let content = c.content(&self.original);
+    let n = t.start_len(content);
+    let trimmed_len = content.len() - n;
+    if trimmed_len > 0 {
+      if n > 0 {
+        let trimmed = content[n..].to_owned();
+        let store_name = c.store_name;
+        let edited = c.edited;
+        let split_at = c.end as i64 - trimmed_len as i64;
+        if split_at > c.start as i64 && split_at < c.end as i64 {
+          let new_idx = self.raw_split(idx, split_at as u32);
+          if edited {
+            self.chunk_mut(new_idx).edit(&trimmed, store_name, true);
+          }
+          self.chunk_mut(idx).edit("", false, true);
+        } else {
+          self.chunk_mut(idx).edit(&trimmed, store_name, true);
+        }
+      }
+      true
+    } else {
+      let c = self.chunk_mut(idx);
+      c.edit("", false, true);
+      strip_start(&mut c.outro, t);
+      !c.outro.is_empty()
+    }
+  }
+
+  /// Port of `Chunk.prototype.trimEnd`
+  fn chunk_trim_end(&mut self, idx: u32, t: &Trimmer) -> bool {
+    strip_end(&mut self.chunk_mut(idx).outro, t);
+    if !self.chunk(idx).outro.is_empty() {
+      return true;
+    }
+    let c = self.chunk(idx);
+    let content = c.content(&self.original);
+    let n = t.end_len(content);
+    let trimmed_len = content.len() - n;
+    if trimmed_len > 0 {
+      if n > 0 {
+        let trimmed = content[..trimmed_len].to_owned();
+        let store_name = c.store_name;
+        let edited = c.edited;
+        let split_at = c.start as i64 + trimmed_len as i64;
+        if split_at > c.start as i64 && split_at < c.end as i64 {
+          let new_idx = self.raw_split(idx, split_at as u32);
+          self.chunk_mut(new_idx).edit("", false, true);
+          if edited {
+            self.chunk_mut(idx).edit(&trimmed, store_name, true);
+          }
+        } else {
+          self.chunk_mut(idx).edit(&trimmed, store_name, true);
+        }
+      }
+      true
+    } else {
+      let c = self.chunk_mut(idx);
+      c.edit("", false, true);
+      strip_end(&mut c.intro, t);
+      !c.intro.is_empty()
+    }
+  }
+
+  fn after_trim_split(&mut self, idx: u32) {
+    let next = self.chunk(idx).next;
+    if idx == self.last_chunk {
+      self.last_chunk = next;
+    }
+  }
+
   pub fn trim_start_aborted(&mut self, char_type: Option<&str>) -> bool {
-    let pat = "^".to_owned() + char_type.unwrap_or("\\s") + "+";
-    let regexp = Regex::new(pat.as_str()).unwrap();
-    self.intro = regexp.replace(&self.intro, "").to_string();
+    let t = match Trimmer::new(char_type, true) {
+      Ok(t) => t,
+      Err(_) => return false,
+    };
+    strip_start(&mut self.intro, &t);
     if !self.intro.is_empty() {
       return true;
     }
-    let mut cur = Some(Rc::clone(&self.first_chunk));
-
-    while let Some(c) = cur {
-      let mut _cur = c.borrow_mut();
-      // let end = _cur.end;
-      let aborted = _cur.trim_start(&regexp);
+    let mut idx = self.first_chunk;
+    while idx != NONE {
+      let end = self.chunk(idx).end;
+      let aborted = self.chunk_trim_start(idx, &t);
+      if self.chunk(idx).end != end {
+        self.after_trim_split(idx);
+      }
       if aborted {
         return true;
       }
-      cur = _cur.next.clone();
+      idx = self.chunk(idx).next;
     }
-
     false
   }
 
@@ -733,24 +1141,26 @@ impl MagicString {
   }
 
   pub fn trim_end_aborted(&mut self, char_type: Option<&str>) -> bool {
-    let pat = char_type.unwrap_or("\\s").to_owned() + "+$";
-    let regexp = Regex::new(pat.as_str()).unwrap();
-    self.outro = regexp.replace(&self.outro, "").to_string();
+    let t = match Trimmer::new(char_type, false) {
+      Ok(t) => t,
+      Err(_) => return false,
+    };
+    strip_end(&mut self.outro, &t);
     if !self.outro.is_empty() {
       return true;
     }
-    let mut cur = Some(Rc::clone(&self.last_chunk));
-
-    while let Some(c) = cur {
-      let mut _cur = c.borrow_mut();
-      // let end = _cur.end;
-      let aborted = _cur.trim_end(&regexp);
+    let mut idx = self.last_chunk;
+    while idx != NONE {
+      let end = self.chunk(idx).end;
+      let aborted = self.chunk_trim_end(idx, &t);
+      if self.chunk(idx).end != end {
+        self.after_trim_split(idx);
+      }
       if aborted {
         return true;
       }
-      cur = _cur.previous.as_ref().map(Rc::clone);
+      idx = self.chunk(idx).previous;
     }
-
     false
   }
 
@@ -765,7 +1175,32 @@ impl MagicString {
   }
 
   pub fn has_changed(&self) -> bool {
-    self.original != self.to_string()
+    let original = self.original.as_str();
+    let orig = original.as_bytes();
+    let mut pos = 0usize;
+    let mut same = |piece: &str| -> bool {
+      let p = piece.as_bytes();
+      if orig.len() < pos + p.len() || &orig[pos..pos + p.len()] != p {
+        return false;
+      }
+      pos += p.len();
+      true
+    };
+    if !same(&self.intro) {
+      return true;
+    }
+    let mut idx = self.first_chunk;
+    while idx != NONE {
+      let c = self.chunk(idx);
+      if !same(&c.intro) || !same(c.content(original)) || !same(&c.outro) {
+        return true;
+      }
+      idx = c.next;
+    }
+    if !same(&self.outro) {
+      return true;
+    }
+    pos != orig.len()
   }
 
   pub fn replace_by_regexp(
@@ -774,168 +1209,190 @@ impl MagicString {
     replacement: &str,
     global: bool,
   ) -> Result<&Self> {
-    let this = self as *mut Self;
-
-    let regexp = Regex::new(search_value).unwrap();
-    let str = self.original.as_str();
-    let matches = match_all(&regexp, str, global);
-
-    let get_replacement = |match_item: &Captures| {
-      let regexp = Regex::new(r"\$(\$|&|(\d+))").unwrap();
-      regexp.replace(replacement, |caps: &Captures| {
-        let matched = &caps[0];
-        let i = &caps[1];
-        match i {
-          "$" => "$".to_string(),
-          "&" => matched.to_string(),
-          num_str => {
-            if let Ok(num) = num_str.parse::<usize>() {
-              if num < match_item.len() {
-                match_item.get(num).unwrap().as_str().to_string()
-              } else {
-                format!("${}", i)
-              }
-            } else {
-              format!("${}", i)
-            }
-          }
-        }
-      })
-    };
-
-    for (idx, caps) in matches.0.iter().enumerate() {
-      let _replacement = get_replacement(caps);
-      let offset = matches.1.get(idx).unwrap_or(&0);
-      let start = (caps.get(0).unwrap().start() + *offset) as i32;
-      let end = (caps.get(0).unwrap().end() + *offset) as i32;
-      unsafe {
-        (*this).overwrite(start, end, _replacement.into_owned().as_str(), None)?;
+    let re = cached_regex(search_value)?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for caps in re.captures_iter(&self.original) {
+      let m = caps.get(0).unwrap();
+      let rep = expand_replacement(replacement, &caps);
+      if rep != m.as_str() {
+        edits.push((m.start(), m.end(), rep));
       }
+      if !global {
+        break;
+      }
+    }
+    for (start, end, rep) in edits {
+      self.overwrite(start as i32, end as i32, &rep, None)?;
     }
     Ok(self)
   }
 
   pub fn replace_by_string(&mut self, search_value: &str, replacement: &str) -> Result<&Self> {
-    let start = self.original.find(search_value);
-
-    if let Some(start) = start {
+    if let Some(start) = self.original.find(search_value) {
       self.overwrite(
         start as i32,
-        (start + search_value.chars().count()) as i32,
+        (start + search_value.len()) as i32,
         replacement,
         None,
       )?;
     }
-
     Ok(self)
   }
 
   pub fn replace_all_by_string(&mut self, search_value: &str, replacement: &str) -> Result<&Self> {
-    let mut start = self.original.find(search_value);
-    let mut offset: usize = 0;
-    while let Some(_start) = start {
-      let _start = _start + offset;
-      offset = _start + search_value.len();
-      self.overwrite(_start as i32, offset as i32, replacement, None)?;
-      start = if offset <= self.original.len() {
-        self.original[offset..].find(search_value)
-      } else {
-        None
+    if search_value.is_empty() {
+      return Ok(self);
+    }
+    let mut from = 0usize;
+    let mut edits: Vec<usize> = Vec::new();
+    while let Some(p) = self.original[from..].find(search_value) {
+      edits.push(from + p);
+      from = from + p + search_value.len();
+    }
+    if search_value != replacement {
+      for start in edits {
+        self.overwrite(
+          start as i32,
+          (start + search_value.len()) as i32,
+          replacement,
+          None,
+        )?;
       }
     }
-
     Ok(self)
   }
 
-  fn _ensure_indent_str(&mut self) -> Result<()> {
+  fn ensure_indent_str(&mut self) -> Result<()> {
     if self.indent_str.is_none() {
       self.indent_str = Some(guess_indent(&self.original)?);
     }
     Ok(())
   }
 
-  fn _split(&mut self, index: u32) -> Result<()> {
-    if self.start_index_chunk_map.contains_key(&index)
-      || self.end_index_chunk_map.contains_key(&index)
-    {
-      return Ok(());
+  /// Ensures a chunk boundary at `index`, splitting when needed.
+  /// Returns `(chunk ending at index, chunk starting at index)`, `NONE` when absent.
+  fn split(&mut self, index: u32) -> Result<(u32, u32)> {
+    let mut idx = self.last_searched_chunk;
+    let c = self.chunk(idx);
+    if index == c.start {
+      return Ok((c.orig_previous, idx));
     }
-
-    let chunk = self.last_searched_chunk.clone();
-
-    let is_forward = index < chunk.borrow().start;
-
-    let mut cur = Some(chunk);
-
-    while let Some(c) = cur {
-      if c.borrow().contains(index) {
-        self._split_chunk(c, index)?;
-        return Ok(());
+    if index == c.end {
+      return Ok((idx, c.orig_next));
+    }
+    let forward = index > c.end;
+    loop {
+      let c = self.chunk(idx);
+      if c.start < index && index < c.end {
+        let new_idx = self.split_chunk(idx, index)?;
+        return Ok((idx, new_idx));
+      }
+      if index == c.start {
+        let prev = c.orig_previous;
+        self.last_searched_chunk = idx;
+        return Ok((prev, idx));
+      }
+      if index == c.end {
+        let next = c.orig_next;
+        self.last_searched_chunk = idx;
+        return Ok((idx, next));
+      }
+      idx = if forward {
+        c.orig_next
       } else {
-        cur = {
-          if is_forward {
-            self
-              .end_index_chunk_map
-              .get(&c.borrow().start)
-              .map(Rc::clone)
-          } else {
-            self
-              .start_index_chunk_map
-              .get(&c.borrow().end)
-              .map(Rc::clone)
-          }
-        }
+        c.orig_previous
+      };
+      if idx == NONE {
+        return Ok((NONE, NONE));
       }
     }
-
-    Ok(())
   }
 
-  fn _split_chunk(&mut self, chunk: Rc<RefCell<Chunk>>, index: u32) -> Result<()> {
-    if chunk.borrow().is_edited() && !chunk.borrow().content.is_empty() {
-      if let Some((line, column)) = self._locator.locate(index as usize) {
+  /// Port of `Chunk.prototype.split`; returns the new chunk index
+  fn raw_split(&mut self, idx: u32, index: u32) -> u32 {
+    let new_idx = self.chunks.len() as u32;
+    let c = self.chunk_mut(idx);
+    let mut new_chunk = Chunk::new(index, c.end);
+    new_chunk.outro = std::mem::take(&mut c.outro);
+    c.end = index;
+    if c.edited {
+      new_chunk.edit("", false, false);
+      let store_name = c.store_name;
+      c.edit("", store_name, true);
+    }
+    new_chunk.next = c.next;
+    new_chunk.previous = idx;
+    new_chunk.orig_next = c.orig_next;
+    new_chunk.orig_previous = idx;
+    c.next = new_idx;
+    c.orig_next = new_idx;
+    let next = new_chunk.next;
+    let orig_next = new_chunk.orig_next;
+    self.chunks.push(new_chunk);
+    if next != NONE {
+      self.chunk_mut(next).previous = new_idx;
+    }
+    if orig_next != NONE {
+      self.chunk_mut(orig_next).orig_previous = new_idx;
+    }
+    if self.last_orig == idx {
+      self.last_orig = new_idx;
+    }
+    new_idx
+  }
+
+  fn split_chunk(&mut self, idx: u32, index: u32) -> Result<u32> {
+    {
+      let c = self.chunk(idx);
+      if c.edited && !c.content(&self.original).is_empty() {
+        let (line, column) = self.locate_js(index, &mut 0);
         return Err(Error::from_reason(
-          FmsErrType::SplitChunk,
-          format!(
+          StrionErrType::SplitChunk,
+          &format!(
             "Cannot split a chunk that has already been edited ({}:{} – '{}')",
             line,
             column,
-            chunk.borrow().original
-          )
-          .as_str(),
-        ));
-      } else {
-        return Err(Error::from_reason(
-          FmsErrType::SplitChunk,
-          "Cannot split a chunk that has already been edited",
+            c.original(&self.original)
+          ),
         ));
       }
     }
 
-    let new_chunk = Chunk::split(Rc::clone(&chunk), index)?;
-    self
-      .start_index_chunk_map
-      .insert(index, Rc::clone(&new_chunk));
-    self.end_index_chunk_map.insert(index, Rc::clone(&chunk));
-    self
-      .end_index_chunk_map
-      .insert(new_chunk.borrow().end, Rc::clone(&new_chunk));
-    self.last_searched_chunk = Rc::clone(&chunk);
-    if self.last_chunk == chunk {
-      self.last_chunk = new_chunk
+    let new_idx = self.raw_split(idx, index);
+    if self.last_chunk == idx {
+      self.last_chunk = new_idx;
     }
-    Ok(())
+    self.last_searched_chunk = idx;
+    Ok(new_idx)
   }
 
+  /// total output length in bytes
+  pub fn len(&self) -> usize {
+    let original = self.original.as_str();
+    let mut len = self.intro.len() + self.outro.len();
+    let mut idx = self.first_chunk;
+    while idx != NONE {
+      let c = self.chunk(idx);
+      len += c.intro.len() + c.content_len(original) + c.outro.len();
+      idx = c.next;
+    }
+    len
+  }
+
+  #[allow(clippy::inherent_to_string)]
   pub fn to_string(&self) -> String {
-    let mut str = self.intro.clone();
-    let _ = Chunk::each_next(Rc::clone(&self.first_chunk), |chunk| {
-      str.push_str(chunk.borrow().intro.as_str());
-      str.push_str(chunk.borrow().content.as_str());
-      str.push_str(chunk.borrow().outro.as_str());
-      Ok(false)
-    });
-    str.push_str(self.outro.as_str());
-    str
+    let original = self.original.as_str();
+    let mut s = String::with_capacity(self.original.len() + self.extra_len);
+    s.push_str(&self.intro);
+    let mut idx = self.first_chunk;
+    while idx != NONE {
+      let c = self.chunk(idx);
+      s.push_str(&c.intro);
+      s.push_str(c.content(original));
+      s.push_str(&c.outro);
+      idx = c.next;
+    }
+    s.push_str(&self.outro);
+    s
   }
 }

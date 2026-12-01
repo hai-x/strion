@@ -1,1 +1,1 @@
-export * from 'fast-magic-string-wasm32-wasi'
+export * from 'strion-wasm32-wasi'

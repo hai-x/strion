@@ -62,7 +62,7 @@ function __napi_rs_initialize_modules(__napiInstance) {
   __napiInstance.exports['__napi_register__JsMagicStringOptions_struct_1']?.()
   __napiInstance.exports['__napi_register__JsGenerateMapOptions_struct_2']?.()
   __napiInstance.exports['__napi_register__JsOverwriteOptions_struct_3']?.()
-  __napiInstance.exports['__napi_register__FmsRegex_struct_4']?.()
+  __napiInstance.exports['__napi_register__StrionRegex_struct_4']?.()
   __napiInstance.exports['__napi_register__JsSourceMap_struct_5']?.()
   __napiInstance.exports['__napi_register__JsDecodedMap_struct_6']?.()
   __napiInstance.exports['__napi_register__JsMagicString_struct_7']?.()

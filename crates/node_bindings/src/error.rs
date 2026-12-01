@@ -1,40 +1,40 @@
-use fast_magic_string::error::{Error, FmsErrType};
+use strion::error::{Error, StrionErrType};
 
 #[inline]
 pub fn to_napi_error(err: Error) -> napi::Error {
   let mut reason = String::from("<rust-magic-string> ");
   match err.err_type {
-    FmsErrType::Default => {
+    StrionErrType::Default => {
       reason.push_str("Default error (not expected to occur)");
     }
-    FmsErrType::Deprecated => {
+    StrionErrType::Deprecated => {
       reason.push_str("Deprecated api error");
     }
-    FmsErrType::Range => {
+    StrionErrType::Range => {
       reason.push_str("Index out of range");
     }
-    FmsErrType::Overwrite => {
+    StrionErrType::Overwrite => {
       reason.push_str("Overwrite error");
     }
-    FmsErrType::Type => {
+    StrionErrType::Type => {
       reason.push_str("TypeError");
     }
-    FmsErrType::SplitChunk => {
+    StrionErrType::SplitChunk => {
       reason.push_str("Split chunk error");
     }
-    FmsErrType::JSON => {
+    StrionErrType::JSON => {
       reason.push_str("Json serialize error");
     }
-    FmsErrType::IO => {
+    StrionErrType::IO => {
       reason.push_str("IO error");
     }
-    FmsErrType::Vlq => {
+    StrionErrType::Vlq => {
       reason.push_str("Vlq encode error");
     }
-    FmsErrType::StringFromUTF8 => {
+    StrionErrType::StringFromUTF8 => {
       reason.push_str("String from utf-8 error");
     }
-    FmsErrType::Slice => {
+    StrionErrType::Slice => {
       reason.push_str("Slice error");
     }
   }

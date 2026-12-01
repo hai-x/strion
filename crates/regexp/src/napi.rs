@@ -1,15 +1,18 @@
 // https://github.com/web-infra-dev/rspack/blob/main/crates/rspack_regex/src/napi.rs
 
 use napi::{
-  bindgen_prelude::{FromNapiValue, Function, ToNapiValue, TypeName, ValidateNapiValue},
-  Env, JsObject, NapiRaw, NapiValue,
+  bindgen_prelude::{
+    FromNapiValue, Function, JsObjectValue, Object, ToNapiValue, TypeName, Unknown,
+    ValidateNapiValue,
+  },
+  Env, JsValue,
 };
 
-use crate::FmsRegex;
+use crate::StrionRegex;
 
-impl ValidateNapiValue for FmsRegex {}
+impl ValidateNapiValue for StrionRegex {}
 
-impl TypeName for FmsRegex {
+impl TypeName for StrionRegex {
   fn type_name() -> &'static str {
     "RegExp"
   }
@@ -19,25 +22,22 @@ impl TypeName for FmsRegex {
   }
 }
 
-impl FromNapiValue for FmsRegex {
+impl FromNapiValue for StrionRegex {
   unsafe fn from_napi_value(
     env: napi::sys::napi_env,
     napi_val: napi::sys::napi_value,
   ) -> napi::Result<Self> {
-    let js_object = unsafe { JsObject::from_raw_unchecked(env, napi_val) };
+    let js_object = unsafe { Object::from_napi_value(env, napi_val)? };
 
     let env = Env::from(env);
     let global = env.get_global()?;
     let object_prototype_to_string = global
-      .get_named_property_unchecked::<JsObject>("Object")?
-      .get_named_property::<JsObject>("prototype")?
-      .get_named_property::<Function>("toString")?;
+      .get_named_property_unchecked::<Object>("Object")?
+      .get_named_property::<Object>("prototype")?
+      .get_named_property::<Function<(), Unknown>>("toString")?;
 
-    let js_string = object_prototype_to_string
-      .apply(&js_object, env.get_undefined()?.into_unknown())?
-      // .call_without_args(Some(&js_object))?
-      .coerce_to_string()?
-      .into_utf8()?;
+    let js_unknown = object_prototype_to_string.apply(&js_object, ())?;
+    let js_string = js_unknown.coerce_to_string()?.into_utf8()?;
     let js_object_type = js_string.as_str()?;
 
     if js_object_type == "[object RegExp]" {
@@ -58,7 +58,7 @@ impl FromNapiValue for FmsRegex {
   }
 }
 
-impl ToNapiValue for FmsRegex {
+impl ToNapiValue for StrionRegex {
   unsafe fn to_napi_value(
     env: napi::sys::napi_env,
     val: Self,
@@ -66,11 +66,8 @@ impl ToNapiValue for FmsRegex {
     let env = Env::from(env);
 
     let global = env.get_global()?;
-    let regex = global.get_named_property::<Function<'_, _>>("RegExp")?;
+    let regex = global.get_named_property::<Function<(String, String), Unknown>>("RegExp")?;
 
-    let flags = env.create_string(&val.flags)?;
-    let source = env.create_string(&val.source)?;
-
-    Ok(regex.new_instance((source, flags))?.raw())
+    Ok(regex.new_instance((val.source, val.flags))?.raw())
   }
 }

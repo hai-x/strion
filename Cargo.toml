@@ -5,12 +5,18 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/hai-x/fast-magic-string"
+repository = "https://github.com/hai-x/strion"
 
 
 [workspace.dependencies]
-napi = { version = "3.0.0-alpha.24" }
+napi = { version = "3" }
 napi-build = { version = "2.1.4" }
-napi-derive = { version = "3.0.0-alpha.22" }
+napi-derive = { version = "3" }
 mimalloc = "0.1.42"
 tikv-jemallocator = "0.6.0"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"

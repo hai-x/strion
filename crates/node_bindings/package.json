@@ -1,15 +1,17 @@
 {
-  "name": "fast-magic-string",
+  "name": "strion",
   "version": "0.1.0",
-  "main": "index.js",
+  "description": "A fast string manipulator with source map generation",
+  "main": "main.js",
   "types": "index.d.ts",
   "files": [
     "*.node",
+    "main.js",
     "index.js",
     "index.d.ts"
   ],
-  "repository": "https://github.com/hai-x/fast-magic-string",
-  "bugs": "https://github.com/hai-x/fast-magic-string/issues",
+  "repository": "https://github.com/hai-x/strion",
+  "bugs": "https://github.com/hai-x/strion/issues",
   "keywords": [
     "magic-string",
     "napi",
@@ -23,18 +25,20 @@
   "napi": {
     "binaryName": "node_bindings",
     "targets": [
+      "aarch64-apple-darwin",
       "x86_64-apple-darwin",
-      "x86_64-pc-windows-msvc",
+      "aarch64-unknown-linux-gnu",
+      "aarch64-unknown-linux-musl",
+      "riscv64gc-unknown-linux-gnu",
+      "riscv64gc-unknown-linux-musl",
+      "powerpc64le-unknown-linux-gnu",
+      "s390x-unknown-linux-gnu",
       "x86_64-unknown-linux-gnu",
       "x86_64-unknown-linux-musl",
-      "x86_64-unknown-freebsd",
-      "i686-pc-windows-msvc",
-      "armv7-unknown-linux-gnueabihf",
-      "aarch64-unknown-linux-gnu",
-      "aarch64-apple-darwin",
-      "aarch64-unknown-linux-musl",
+      "wasm32-wasip1-threads",
       "aarch64-pc-windows-msvc",
-      "wasm32-wasip1-threads"
+      "i686-pc-windows-msvc",
+      "x86_64-pc-windows-msvc"
     ],
     "wasm": {
       "initialMemory": 16384,
@@ -44,12 +48,11 @@
     }
   },
   "license": "MIT",
-  "dependencies": {},
   "devDependencies": {
-    "@napi-rs/cli": "^3.0.0-alpha.65",
-    "@napi-rs/wasm-runtime": "^0.2.4",
+    "@napi-rs/cli": "^3.8.6",
+    "@napi-rs/wasm-runtime": "^1.2.3",
     "@types/node": "22.8.7",
-    "emnapi": "^1.2.0"
+    "emnapi": "^1.11.3"
   },
   "engines": {
     "node": ">= 10"
@@ -63,17 +66,19 @@
     "version": "napi version"
   },
   "optionalDependencies": {
-    "fast-magic-string-darwin-x64": "workspace:*",
-    "fast-magic-string-win32-x64-msvc": "workspace:*",
-    "fast-magic-string-linux-x64-gnu": "workspace:*",
-    "fast-magic-string-linux-x64-musl": "workspace:*",
-    "fast-magic-string-freebsd-x64": "workspace:*",
-    "fast-magic-string-win32-ia32-msvc": "workspace:*",
-    "fast-magic-string-linux-arm-gnueabihf": "workspace:*",
-    "fast-magic-string-linux-arm64-gnu": "workspace:*",
-    "fast-magic-string-darwin-arm64": "workspace:*",
-    "fast-magic-string-linux-arm64-musl": "workspace:*",
-    "fast-magic-string-win32-arm64-msvc": "workspace:*",
-    "fast-magic-string-wasm32-wasi": "workspace:*"
+    "strion-darwin-arm64": "workspace:*",
+    "strion-darwin-x64": "workspace:*",
+    "strion-linux-arm64-gnu": "workspace:*",
+    "strion-linux-arm64-musl": "workspace:*",
+    "strion-linux-riscv64-gnu": "workspace:*",
+    "strion-linux-riscv64-musl": "workspace:*",
+    "strion-linux-ppc64-gnu": "workspace:*",
+    "strion-linux-s390x-gnu": "workspace:*",
+    "strion-linux-x64-gnu": "workspace:*",
+    "strion-linux-x64-musl": "workspace:*",
+    "strion-wasm32-wasi": "workspace:*",
+    "strion-win32-arm64-msvc": "workspace:*",
+    "strion-win32-ia32-msvc": "workspace:*",
+    "strion-win32-x64-msvc": "workspace:*"
   }
 }

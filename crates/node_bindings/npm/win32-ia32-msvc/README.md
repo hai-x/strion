@@ -1,3 +1,3 @@
-# `fast-magic-string-win32-ia32-msvc`
+# `strion-win32-ia32-msvc`
 
-This is the **i686-pc-windows-msvc** binary for `fast-magic-string`
+This is the **i686-pc-windows-msvc** binary for `strion`

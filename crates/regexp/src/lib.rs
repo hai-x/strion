@@ -2,21 +2,21 @@ use std::fmt::{Debug, Error};
 
 mod napi;
 
-pub struct FmsRegex {
+pub struct StrionRegex {
   pub flags: String,
   pub source: String,
 }
 
-impl Debug for FmsRegex {
+impl Debug for StrionRegex {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("FmsRegex")
+    f.debug_struct("StrionRegex")
       .field("flags", &self.flags)
       .field("source", &self.source)
       .finish()
   }
 }
 
-impl FmsRegex {
+impl StrionRegex {
   pub fn new(&self, expr: &str) -> Result<Self, Error> {
     Self::with_flags(expr, "")
   }

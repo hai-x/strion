@@ -1,3 +1,3 @@
-# `fast-magic-string-darwin-x64`
+# `strion-darwin-x64`
 
-This is the **x86_64-apple-darwin** binary for `fast-magic-string`
+This is the **x86_64-apple-darwin** binary for `strion`

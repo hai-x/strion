@@ -1,5 +1,5 @@
 {
-  "name": "fast-magic-string-darwin-arm64",
+  "name": "strion-darwin-arm64",
   "version": "0.1.0",
   "cpu": [
     "arm64"
@@ -22,8 +22,8 @@
     "access": "public",
     "provenance": true
   },
-  "repository": "https://github.com/hai-x/fast-magic-string",
-  "bugs": "https://github.com/hai-x/fast-magic-string/issues",
+  "repository": "https://github.com/hai-x/strion",
+  "bugs": "https://github.com/hai-x/strion/issues",
   "os": [
     "darwin"
   ]

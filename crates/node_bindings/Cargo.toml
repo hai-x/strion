@@ -1,6 +1,7 @@
 [package]
-name = "fms_node_bindings"
+name = "strion_node_bindings"
 version = "0.1.0"
+publish = false
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -13,14 +14,13 @@ napi = { workspace = true }
 napi-build = { workspace = true }
 napi-derive = { workspace = true }
 
-fast_magic_string = { path = "../core" }
-fms_malloc = { path = "../malloc" }
-fms_regexp = { path = "../regexp" }
+strion = { path = "../core" }
+strion_allocator = { path = "../allocator" }
+strion_regexp = { path = "../regexp" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 
 [build-dependencies]
 napi-build = "2.0.1"
-
-[profile.release]
-lto = true
-strip = "symbols"

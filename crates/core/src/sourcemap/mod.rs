@@ -2,14 +2,9 @@
  * SourceMap Spec
  * https://docs.google.com/document/d/1U1RGAehQwRypUTovF1KRlpiOFze0b-_2gc6fAH0KY0k/edit?pli=1#heading=h.mofvlxcwqzej
  */
-extern crate serde_json;
-
 pub mod bit_set;
 pub mod error;
 pub mod mappings;
-
-#[macro_use(concat_string)]
-extern crate fms_utils;
 
 use base64::{engine::general_purpose, Engine};
 use error::SourcemapError;
@@ -28,6 +23,19 @@ pub struct DecodedMap {
   pub sources_content: Option<Vec<String>>,
   pub names: Vec<String>,
   pub mappings: Mappings,
+  pub x_google_ignoreList: Option<Vec<u8>>,
+}
+
+/// Decoded map with mappings in the flat `FlatDecodedSink` layout
+#[allow(non_snake_case)]
+pub struct FlatDecodedMap {
+  pub version: u8,
+  pub file: Option<String>,
+  pub source_root: Option<String>,
+  pub sources: Vec<String>,
+  pub sources_content: Option<Vec<String>>,
+  pub names: Vec<String>,
+  pub mappings: Vec<u32>,
   pub x_google_ignoreList: Option<Vec<u8>>,
 }
 
@@ -97,6 +105,7 @@ impl SourceMap {
     })
   }
 
+  #[allow(clippy::inherent_to_string)]
   pub fn to_string(&self) -> Result<String, ()> {
     let s = serde_json::to_string(self);
     match s {
@@ -107,9 +116,8 @@ impl SourceMap {
 
   pub fn to_url(&self) -> Result<String, ()> {
     let str = self.to_string()?;
-    Ok(concat_string!(
-      "data:application/json;charset=utf-8;base64,",
-      general_purpose::STANDARD.encode(&str)
-    ))
+    let mut out = String::from("data:application/json;charset=utf-8;base64,");
+    out.push_str(&general_purpose::STANDARD.encode(&str));
+    Ok(out)
   }
 }

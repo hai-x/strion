@@ -39,9 +39,9 @@ if (__nodeFs.existsSync(__wasmDebugFilePath)) {
   __wasmFilePath = __wasmDebugFilePath
 } else if (!__nodeFs.existsSync(__wasmFilePath)) {
   try {
-    __wasmFilePath = __nodePath.resolve('fast-magic-string-wasm32-wasi')
+    __wasmFilePath = __nodePath.resolve('strion-wasm32-wasi')
   } catch {
-    throw new Error('Cannot find node_bindings.wasm32-wasi.wasm file, and fast-magic-string-wasm32-wasi package is not installed.')
+    throw new Error('Cannot find node_bindings.wasm32-wasi.wasm file, and strion-wasm32-wasi package is not installed.')
   }
 }
 
@@ -86,7 +86,7 @@ function __napi_rs_initialize_modules(__napiInstance) {
   __napiInstance.exports['__napi_register__JsMagicStringOptions_struct_1']?.()
   __napiInstance.exports['__napi_register__JsGenerateMapOptions_struct_2']?.()
   __napiInstance.exports['__napi_register__JsOverwriteOptions_struct_3']?.()
-  __napiInstance.exports['__napi_register__FmsRegex_struct_4']?.()
+  __napiInstance.exports['__napi_register__StrionRegex_struct_4']?.()
   __napiInstance.exports['__napi_register__JsSourceMap_struct_5']?.()
   __napiInstance.exports['__napi_register__JsDecodedMap_struct_6']?.()
   __napiInstance.exports['__napi_register__JsMagicString_struct_7']?.()

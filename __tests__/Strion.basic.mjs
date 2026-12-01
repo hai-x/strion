@@ -1,4 +1,4 @@
-import { MagicString as RustMagicString } from 'fast-magic-string'
+import { MagicString as RustMagicString } from 'strion'
 import MagicString from 'magic-string'
 import { SourceMapConsumer } from 'source-map-js'
 

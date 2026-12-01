@@ -1,3 +1,3 @@
-# `fast-magic-string-wasm32-wasi`
+# `strion-wasm32-wasi`
 
-This is the **wasm32-wasip1-threads** binary for `fast-magic-string`
+This is the **wasm32-wasip1-threads** binary for `strion`
